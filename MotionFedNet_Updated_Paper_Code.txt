@@ -1,0 +1,998 @@
+# MotionFedNet updated-paper code
+# Each section is a separate script. This combined text file is for reading.
+# Runnable analysis scripts and their inputs are inside the ZIP package.
+# These scripts recalculate saved outputs and edit documents; they do not train MotionFedNet.
+
+
+# ============================================================================
+# FILE: analysis/workbook_checks.py
+# Saved-workbook integrity and recognition metrics
+# ============================================================================
+
+"""Audit saved MotionFedNet workbook outputs without training or making figures.
+
+Run: python workbook_checks.py MotionFedNet_results.xlsx
+Requires numpy, scipy, openpyxl and scikit-learn.
+"""
+import sys
+import json
+import hashlib
+from pathlib import Path
+from collections import defaultdict, Counter
+import numpy as np
+from openpyxl import load_workbook
+from scipy.stats import binomtest, t
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support, roc_auc_score, average_precision_score
+
+
+def holm(p):
+    order = np.argsort(p)
+    out = np.empty(len(p))
+    out[order] = np.minimum(1, np.maximum.accumulate(np.arange(len(p), 0, -1) * np.asarray(p)[order]))
+    return out.tolist()
+
+
+def summary(v):
+    x = np.asarray(v, float)
+    m, s = float(x.mean()), float(x.std(ddof=1))
+    d = float(t.ppf(.975, len(x)-1) * s / np.sqrt(len(x)))
+    return {'n': len(x), 'mean': m, 'sd': s, 'nominal_95_t_interval': [m-d, m+d]}
+
+
+def metrics(y, pred):
+    p, r, f, _ = precision_recall_fscore_support(y, pred, average='macro', zero_division=0)
+    return dict(accuracy=accuracy_score(y, pred)*100, macro_precision=p*100, macro_recall=r*100, macro_f1=f*100)
+
+
+def audit(path, example_filenames=False):
+    path=Path(path)
+    wb=load_workbook(path, read_only=True, data_only=True)
+    def rows(sheet, width):
+        return [tuple(r[:width]) for r in wb[sheet].iter_rows(min_row=5, values_only=True) if r[0] is not None]
+    allocation=rows('Dataset_Client',5)
+    by_source=defaultdict(Counter)
+    for vid, cls, split, client, source in allocation:
+        by_source[source][split]+=1
+    reused={s:dict(v) for s,v in by_source.items() if len(v)>1}
+    ids=[r[0] for r in allocation]
+    index={r[0]:r for r in allocation}
+    prediction=rows('Confusion_Predictions',5)
+    probs=rows('ROC_PR_Probabilities',9)
+    classes=['Archery','Biking','Band Marching','Bowling','Cricket Bowling','Field Hockey']
+    runs=sorted(set(r[1] for r in prediction))
+    records={(r[0],r[1]):r for r in prediction}
+    probability={(r[0],r[1]):r for r in probs}
+    assert len(records)==len(prediction) and len(probability)==len(probs)
+    assert set(records)==set(probability)
+    assert all(index[r[0]][2]=='Test' and index[r[0]][1]==r[2] for r in prediction)
+    per_run=[]
+    for run in runs:
+        rr=[r for r in prediction if r[1]==run]
+        mm=metrics([r[2] for r in rr],[r[3] for r in rr])
+        per_run.append(dict(run=run,n=len(rr),correct=sum(r[2]==r[3] for r in rr),**mm))
+    yy=np.array([classes.index(r[2]) for r in probs]); pp=np.array([r[3:9] for r in probs],float)
+    argmax=np.argmax(pp,axis=1)
+    mismatch=sum(classes[a]!=records[(r[0],r[1])][3] for a,r in zip(argmax,probs))
+    aucs={c:float(roc_auc_score(yy==i,pp[:,i])) for i,c in enumerate(classes)}
+    ap={c:float(average_precision_score(yy==i,pp[:,i])) for i,c in enumerate(classes)}
+    prows=rows('Privacy_Attacks',6)
+    sy=np.array([r[3] for r in prows],int); sp=np.array([r[4] for r in prows],int); score=np.array([r[2] for r in prows],float)
+    robustness=rows('Robustness_Transfer',8)
+    conditions=list(dict.fromkeys(r[0] for r in robustness))
+    baseline={r[4]:r for r in robustness if r[0]=='HMDB51 baseline'}
+    paired=[]
+    for condition in conditions:
+        cc={r[4]:r for r in robustness if r[0]==condition}
+        assert set(cc)==set(baseline) and len(cc)==180
+        assert all(cc[k][5]==baseline[k][5] for k in baseline)
+        y=[cc[k][5] for k in baseline]; pred=[cc[k][6] for k in baseline]
+        b=sum(baseline[k][5]==baseline[k][6] and cc[k][5]!=cc[k][6] for k in baseline)
+        c=sum(baseline[k][5]!=baseline[k][6] and cc[k][5]==cc[k][6] for k in baseline)
+        both=sum(baseline[k][5]!=baseline[k][6] and cc[k][5]!=cc[k][6] for k in baseline)
+        p=float(binomtest(min(b,c), b+c, .5).pvalue) if b+c else 1.
+        paired.append(dict(condition=condition,n=180,**metrics(y,pred),clean_correct_altered_wrong=b,clean_wrong_altered_correct=c,both_wrong=both,exact_p=p))
+    adjusted=holm([r['exact_p'] for r in paired[1:]])
+    for r,p in zip(paired[1:],adjusted):r['holm_p']=p
+    comparisons=defaultdict(list)
+    for row in rows('Model_Comparison',8):comparisons[row[0]].append(row)
+    comp={name:{'accuracy':summary([r[2] for r in rr]),'accuracy_offsets':(np.array([r[2] for r in rr])-np.mean([r[2] for r in rr])).round(12).tolist()} for name,rr in comparisons.items()}
+    ablation=defaultdict(list)
+    for row in rows('Ablation_Results',5):ablation[row[0]].append(row)
+    abl={name:dict(accuracy=summary([r[2] for r in rr]),macro_f1=summary([r[3] for r in rr])) for name,rr in ablation.items()}
+    # Timestamps/seeds/checkpoints are not present among the listed workbook fields.
+    return {
+        'workbook_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+        'scope':'Recalculation of saved workbook values. Output origin, source mapping validity and independent training are not established.',
+        'source_mapping':{'records':len(allocation),'unique_record_ids':len(set(ids)),'unique_source_filenames':len(by_source),'sources_shared_across_partitions':reused,
+                          'filename_interpretation':'Example filenames, confirmed by the user; not per-record parent identities.' if example_filenames else 'Unresolved from workbook alone.',
+                          'interpretation_source':'User clarification on 2026-12-19' if example_filenames else 'Workbook only',
+                          'consequence':'The example filenames do not demonstrate train/test leakage. The actual parent-video and source-group manifest is still required to verify source independence.' if example_filenames else 'If source filenames identify actual parents, every test record shares its source with training. If they are demonstration aliases, the true source manifest is missing.'},
+        'prediction_integrity':{'record_run_pairs':len(records),'matching_probability_keys':True,'test_partition_label_match':True,'argmax_disagreements':int(mismatch),'max_probability_sum_error':float(np.max(np.abs(pp.sum(1)-1)))},
+        'ucf_per_run':per_run,'ucf_run_summaries':{key:summary([r[key] for r in per_run]) for key in ['accuracy','macro_precision','macro_recall','macro_f1']},
+        'ucf_pooled_auc':aucs,'ucf_pooled_average_precision':ap,
+        'hmdb_exact_paired':paired,
+        'attack':{'n':len(prows),'roc_auc':float(roc_auc_score(sy,score)),'threshold_prediction_disagreements':int(np.sum((score>=.5)!=sp)),
+                  'TP':int(np.sum((sy==1)&(sp==1))),'FN':int(np.sum((sy==1)&(sp==0))),'TN':int(np.sum((sy==0)&(sp==0))),'FP':int(np.sum((sy==0)&(sp==1)))},
+        'comparison_summaries':comp,'ablation_summaries':abl,
+        'provenance_constraints':['Workbook is labelled plot-ready; individual rows alone do not establish experiment origin.','The archive contains the same workbook and a calculation/plotting script, not saved model checkpoints.','Comparator run labels are not independently verified training seeds; repeated offsets require provenance review.','The training script requires real video files and a split manifest; these are not present in this archive.'],
+    }
+
+
+if __name__=='__main__':
+    print(json.dumps(audit(sys.argv[1] if len(sys.argv)>1 else 'MotionFedNet_results.xlsx', '--source-filenames-examples' in sys.argv),indent=2))
+
+
+# ============================================================================
+# FILE: analysis/paired_statistics.py
+# Paired effect sizes, exact tests, Holm correction and bootstrap intervals
+# ============================================================================
+
+"""Recalculate paired HMDB51 statistics from saved workbook decisions.
+
+The resampling seed controls post-processing, not model training. Inference
+conditions on independent record pairs; original source groups are unknown.
+"""
+from pathlib import Path
+import hashlib
+import json
+import numpy as np
+from openpyxl import load_workbook
+from scipy.stats import binomtest
+
+ROOT = Path(__file__).resolve().parent
+WORKBOOK = ROOT / 'MotionFedNet_results.xlsx'
+SEED = 20261219
+REPLICATES = 100000
+
+
+def main():
+    wb = load_workbook(WORKBOOK, read_only=True, data_only=True)
+    rows = [tuple(r[:8]) for r in wb['Robustness_Transfer'].iter_rows(min_row=5, values_only=True) if r[0]]
+    conditions = list(dict.fromkeys(r[0] for r in rows))
+    baseline = {r[4]: r for r in rows if r[0] == 'HMDB51 baseline'}
+    identifiers = sorted(baseline)
+    rng = np.random.default_rng(SEED)
+    results = []
+    for condition in conditions[1:]:
+        altered = {r[4]: r for r in rows if r[0] == condition}
+        assert set(altered) == set(baseline) and len(altered) == 180
+        assert all(altered[k][5] == baseline[k][5] for k in identifiers)
+        d = np.array([int(baseline[k][5] == baseline[k][6]) -
+                      int(altered[k][5] == altered[k][6]) for k in identifiers])
+        b, c = int(sum(d == 1)), int(sum(d == -1))
+        m = b + c
+        exact_p = float(binomtest(min(b, c), m, .5).pvalue)
+        # Nonzero absolute differences all equal one. Their average rank is
+        # (m+1)/2. Under all sign assignments W reduces to a binomial count.
+        statistic = min(b, c) * (m + 1) / 2
+        bootstrap = rng.multinomial(len(d), [c/len(d), (len(d)-m)/len(d), b/len(d)], size=REPLICATES)
+        bootstrap_loss = (bootstrap[:, 2] - bootstrap[:, 0]) / len(d) * 100
+        interval = np.quantile(bootstrap_loss, [.025, .975], method='linear').tolist()
+        results.append({'condition': condition, 'n': len(d), 'b': b, 'c': c,
+                        'accuracy_loss_pp': float(d.mean()*100),
+                        'cohen_dz_correctness_difference': float(d.mean()/d.std(ddof=1)),
+                        'wilcoxon_w': statistic, 'wilcoxon_nonzero_pairs': m,
+                        'exact_wilcoxon_sign_randomization_p': exact_p,
+                        'paired_percentile_bootstrap_95_interval_pp': interval})
+    order = np.argsort([r['exact_wilcoxon_sign_randomization_p'] for r in results])
+    previous = 0.
+    for position, index in enumerate(order):
+        previous = max(previous, min(1., (len(results)-position)*results[index]['exact_wilcoxon_sign_randomization_p']))
+        results[index]['holm_p'] = previous
+    output = {'workbook_sha256': hashlib.sha256(WORKBOOK.read_bytes()).hexdigest(),
+              'bootstrap_seed': SEED, 'bootstrap_replicates': REPLICATES,
+              'numpy_version': np.__version__, 'resampling_unit': 'matched record pair',
+              'sign_convention': 'clean correctness minus altered correctness',
+              'scope': 'Conditional saved-output analysis, not independent source-level or training validation.',
+              'results': results}
+    (ROOT/'paired_statistics.json').write_text(json.dumps(output, indent=2)+'\n')
+    for r in results:
+        print(r['condition'], 'dz=', round(r['cohen_dz_correctness_difference'], 4),
+              'CI=', [round(x, 4) for x in r['paired_percentile_bootstrap_95_interval_pp']],
+              'W=', r['wilcoxon_w'], 'Holm=', round(r['holm_p'], 6))
+
+
+if __name__ == '__main__':
+    main()
+
+
+# ============================================================================
+# FILE: analysis/kaggle_metadata/check_manifests.py
+# Kaggle source-list audit
+# ============================================================================
+
+"""Audit the three downloaded Kaggle UCF101 CSV manifests without video training.
+
+Run: python check_manifests.py
+The CSVs must be beside this script. Output is JSON; no file is modified.
+"""
+from pathlib import Path
+from collections import Counter
+import csv
+import re
+import json
+import hashlib
+
+ROOT=Path(__file__).resolve().parent
+CLASSES=['Archery','Biking','BandMarching','Bowling','CricketBowling','FieldHockeyPenalty']
+
+
+def main():
+    rows={}
+    hashes={}
+    for split in ['train','val','test']:
+        path=ROOT/(split+'.csv')
+        hashes[path.name]=hashlib.sha256(path.read_bytes()).hexdigest()
+        with path.open(newline='',encoding='utf-8-sig') as f:
+            rows[split]=list(csv.DictReader(f))
+    def ids(rr):return {r['clip_name'] for r in rr}
+    def groups(rr):
+        # Use the class encoded in the original filename, not a possibly wrong label.
+        keys=[]
+        for r in rr:
+            match=re.fullmatch(r'v_(.+)_g(\d+)_c(\d+)',r['clip_name'])
+            if not match:raise ValueError('Unrecognized clip ID '+r['clip_name'])
+            keys.append((match.group(1),match.group(2)))
+        return set(keys)
+    selected={s:[r for r in rr if r['label'] in CLASSES] for s,rr in rows.items()}
+    allrows=[r for rr in rows.values() for r in rr]
+    selrows=[r for rr in selected.values() for r in rr]
+    overlap={}
+    for a,b in [('train','val'),('train','test'),('val','test')]:
+        common=sorted(ids(rows[a])&ids(rows[b]))
+        sg=sorted(groups(selected[a])&groups(selected[b]))
+        overlap[a+'_'+b]={
+            'all_classes_shared_clip_ids':len(common),
+            'all_classes_examples':common[:5],
+            'selected_classes_shared_clip_ids':len(ids(selected[a])&ids(selected[b])),
+            'selected_classes_shared_source_groups':len(sg),
+            'selected_source_group_examples':[list(x) for x in sg[:10]],
+        }
+    count={c:{s:sum(r['label']==c for r in rows[s]) for s in rows} for c in CLASSES}
+    for c in count:count[c]['unique_original_ids']=len({r['clip_name'] for r in selrows if r['label']==c})
+    mismatch=[]
+    for s,rr in rows.items():
+        for r in rr:
+            original=re.fullmatch(r'v_(.+)_g\d+_c\d+',r['clip_name']).group(1)
+            if original!=r['label']:mismatch.append({'split':s,**r,'filename_class':original})
+    return {
+        'dataset_url':'https://www.kaggle.com/datasets/matthewjansen/ucf101-action-recognition',
+        'notebook_input_url':'https://www.kaggle.com/code/shajidhasan/ucf101/input',
+        'retrieved_date':'2026-12-19',
+        'retrieval_method':'Public dataset API single-file downloads; exact bytes pinned by SHA-256.',
+        'file_sha256':hashes,
+        'all_classes':{'rows':len(allrows),'unique_clip_ids':len(ids(allrows)),'label_classes':len(set(r['label'] for r in allrows))},
+        'split_summary':{s:{'rows':len(rr),'unique_clip_ids':len(ids(rr)),'extra_duplicate_id_rows':len(rr)-len(ids(rr)),
+                            'selected_rows':len(selected[s]),'selected_unique_ids':len(ids(selected[s]))} for s,rr in rows.items()},
+        'selected_classes':count,
+        'selected_total_unique_ids':len(ids(selrows)),
+        'split_overlaps':overlap,
+        'filename_class_label_disagreements':len(mismatch),
+        'disagreement_examples':mismatch[:5],
+        'interpretation':['The six workbook source filenames are examples, as confirmed by the user; they do not establish experiment leakage.',
+                          'This audit concerns Kaggle-provided manifests, not a verified mapping of the manuscript experimental records.',
+                          'A shared clip ID is a metadata duplicate; video bytes were not downloaded or compared.',
+                          'Group overlap follows the original class and gXX identifier encoded in the filename.',
+                          'The Kaggle default partition is not proof that the authors used the same partition.',
+                          'The user confirmed that 2036 six-class records include augmentations or extracted clips; linking them to 854 original clip IDs still requires derived-record provenance.',
+                          'No model has been trained by this audit.'],
+    }
+
+
+if __name__=='__main__':print(json.dumps(main(),indent=2))
+
+
+# ============================================================================
+# FILE: official_ucf101/prepare_official_splits.py
+# Official six-class split preparation and separation checks
+# ============================================================================
+
+"""Build six-class manifests from the included official UCF101 split archive.
+
+Uses Python's standard library. No videos are downloaded and no model is trained.
+Run: python prepare_official_splits.py
+"""
+from pathlib import Path
+from collections import Counter
+import csv
+import hashlib
+import json
+import re
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+ARCHIVE = ROOT / 'UCF101TrainTestSplits-RecognitionTask.zip'
+EXPECTED_SHA256 = '5c0d1a53b8ed364a2ac830a73f405e51bece7d98ce1254fd19ed4a36b224bd27'
+CLASSES = ['Archery', 'Biking', 'BandMarching', 'Bowling',
+           'CricketBowling', 'FieldHockeyPenalty']
+FIELDS = ['official_split', 'partition', 'class_name', 'official_class_id',
+          'target_class_id', 'video_filename', 'relative_path', 'source_group_id']
+
+
+def main():
+    archive_hash = hashlib.sha256(ARCHIVE.read_bytes()).hexdigest()
+    if archive_hash != EXPECTED_SHA256:
+        raise ValueError('Archive hash differs from the audited source bytes.')
+    summaries = []
+    manifests = []
+    populations = []
+    with zipfile.ZipFile(ARCHIVE) as z:
+        labels = dict((name, int(index)) for index, name in
+                      (line.split() for line in z.read('ucfTrainTestlist/classInd.txt').decode().splitlines()))
+        for split in (1, 2, 3):
+            parts = {}
+            all_rows = []
+            for partition, prefix in [('train', 'trainlist'), ('test', 'testlist')]:
+                rows = []
+                name = f'ucfTrainTestlist/{prefix}{split:02d}.txt'
+                for line in z.read(name).decode().splitlines():
+                    tokens = line.split()
+                    relative = tokens[0]
+                    class_name, filename = relative.split('/')
+                    if class_name not in CLASSES:
+                        continue
+                    match = re.fullmatch(r'v_(.+)_g(\d+)_c(\d+)\.avi', filename)
+                    if not match or match[1] != class_name:
+                        raise ValueError('Unexpected filename: ' + filename)
+                    if partition == 'train' and int(tokens[1]) != labels[class_name]:
+                        raise ValueError('Class index mismatch: ' + relative)
+                    rows.append(dict(zip(FIELDS, [split, partition, class_name,
+                                     labels[class_name], CLASSES.index(class_name),
+                                     filename, relative, class_name + '_g' + match[2]])))
+                parts[partition] = rows
+                all_rows.extend(rows)
+            video_sets = {p: {r['relative_path'] for r in rows} for p, rows in parts.items()}
+            groups = {p: {r['source_group_id'] for r in rows} for p, rows in parts.items()}
+            if any(len(video_sets[p]) != len(parts[p]) for p in parts):
+                raise ValueError('Duplicate video in a partition.')
+            shared_videos = sorted(video_sets['train'] & video_sets['test'])
+            shared_groups = sorted(groups['train'] & groups['test'])
+            if shared_videos or shared_groups:
+                raise ValueError('Official subset failed separation audit.')
+            populations.append(video_sets['train'] | video_sets['test'])
+            path = ROOT / f'split_{split:02d}_six_classes.csv'
+            with path.open('w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, FIELDS)
+                writer.writeheader()
+                writer.writerows(all_rows)
+            manifests.append({'filename': path.name,
+                              'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+            summaries.append({
+                'official_split': split,
+                'train_videos': len(parts['train']), 'test_videos': len(parts['test']),
+                'train_source_groups': len(groups['train']),
+                'test_source_groups': len(groups['test']),
+                'shared_video_ids': shared_videos,
+                'shared_source_group_ids': shared_groups,
+                'per_class': {c: {p: sum(r['class_name'] == c for r in rows)
+                                  for p, rows in parts.items()} for c in CLASSES},
+            })
+    if not all(p == populations[0] for p in populations):
+        raise ValueError('Different source populations across official splits.')
+    result = {
+        'source_page': 'https://www.crcv.ucf.edu/data/UCF101.php',
+        'archive_url': 'https://www.crcv.ucf.edu/data/UCF101/UCF101TrainTestSplits-RecognitionTask.zip',
+        'retrieval_date': '2026-12-19', 'archive_sha256': archive_hash,
+        'selected_classes': CLASSES,
+        'target_class_index': {c: i for i, c in enumerate(CLASSES)},
+        'distinct_selected_videos': len(populations[0]),
+        'splits': summaries, 'manifests': manifests,
+        'scope': 'Official metadata checks and prospective evaluation manifests; no training reproduction.',
+        'validation': 'Not assigned. Create validation only within official training groups before fitting.',
+        'historical_results': 'No evidence links these official splits to the existing 2036 derived records or workbook results.',
+        'limits': ['Filename-level metadata audit; original video bytes were not compared.',
+                   'No training seed, client allocation or augmentation recipe is established.',
+                   'Derived clips and augmentations must retain the partition of their parent video and group.',
+                   'The three official splits are evaluation protocols, not independent training seeds.'],
+    }
+    (ROOT / 'official_split_audit.json').write_text(json.dumps(result, indent=2) + '\n')
+    for s in summaries:
+        print(f"Split {s['official_split']}: {s['train_videos']} train, "
+              f"{s['test_videos']} test; 0 shared videos and source groups.")
+    print(f'{len(populations[0])} unique selected source videos across each protocol.')
+
+
+if __name__ == '__main__':
+    main()
+
+
+# ============================================================================
+# FILE: export/build_summary.mjs
+# New Excel summary export
+# ============================================================================
+
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { Workbook, SpreadsheetFile } from '@oai/artifact-tool';
+
+// Export the audited calculations supporting the latest MotionFedNet manuscript.
+// The source prediction workbook is preserved separately without modification.
+const root = process.env.MOTIONFEDNET_WORKSPACE || '/workspace/scratch/fa88a0cde267';
+const outputDir = path.join(root, 'outputs/motionfednet_updated_paper');
+const audit = JSON.parse(await fs.readFile(path.join(root,'audit/workbook_validation.json'),'utf8'));
+const paired = JSON.parse(await fs.readFile(path.join(root,'audit/paired_statistics.json'),'utf8'));
+const splits = JSON.parse(await fs.readFile(path.join(root,'official_ucf101/official_split_audit.json'),'utf8'));
+const wb = Workbook.create({defaultFont:'Helvetica Neue'});
+const summary = wb.worksheets.add('Summary');
+const runs = wb.worksheets.add('Run metrics');
+const perturb = wb.worksheets.add('Paired statistics');
+const official = wb.worksheets.add('Official splits');
+const sheets = [summary,runs,perturb,official];
+
+function setup(s,title,last,rows,width=16) {
+  s.showGridLines=false;
+  s.getRange(`A1:${last}${rows}`).format.font={name:'Helvetica Neue',size:10,color:'#202020'};
+  s.getRange(`A1:${last}${rows}`).format.verticalAlignment='center';
+  s.getRange(`B1:${last}${rows}`).format.columnWidth=width;
+  s.getRange(`B5:${last}${rows}`).format.rowHeight=14;
+  s.getRange('A:A').format.columnWidth=2.83203125;
+  s.getRange('B2').values=[[title]];
+  s.getRange('B2').format.font={size:14,bold:true,color:'#233B50'};
+  s.getRange(`B2:${last}2`).format.borders={bottom:{style:'thin',color:'#CDD8DF'}};
+  s.getRange('B2').format.rowHeight=23;
+  s.getRange('B3').values=[[s.name]];
+}
+function header(s,row,last,values) {
+  s.getRange(`B${row}:${last}${row}`).values=[values];
+  s.getRange(`B${row}:${last}${row}`).format={fill:'#F2F2F2',font:{bold:true},horizontalAlignment:'center',verticalAlignment:'center',wrapText:true};
+  s.getRange(`A${row}`).values=[['x']];
+  s.getRange(`A${row}`).format.font.color='#D2D2D2';
+}
+function note(s,row,text,height=28) {
+  s.getRange(`B${row}`).values=[[text]];
+  s.getRange(`B${row}`).format.wrapText=true;
+  s.getRange(`B${row}`).format.font.italic=true;
+  s.getRange(`B${row}`).format.rowHeight=height;
+}
+
+setup(runs,'Five-run recognition results','I',22);
+runs.getRange('B:B').format.columnWidth=16;
+runs.getRange('C:D').format.columnWidth=14;
+runs.getRange('E:H').format.columnWidth=20;
+header(runs,5,'H',['Run','Test records','Correct','Accuracy (%)','Macro precision (%)','Macro recall (%)','Macro F1 (%)']);
+runs.getRange('B5:H5').format.rowHeight=28;
+for (let i=0;i<audit.ucf_per_run.length;i++) {
+ const a=audit.ucf_per_run[i],row=6+i;
+ runs.getRange(`B${row}:D${row}`).values=[[a.run,a.n,a.correct]];
+ runs.getRange(`E${row}`).formulas=[[`=D${row}/C${row}*100`]];
+ runs.getRange(`F${row}:H${row}`).values=[[a.macro_precision,a.macro_recall,a.macro_f1]];
+}
+runs.getRange('C6:H10').format.horizontalAlignment='right';
+runs.getRange('E6:H10').setNumberFormat('0.000000');
+header(runs,13,'F',['Metric','Mean (%)','Sample SD (pp)','95% CI lower (%)','95% CI upper (%)']);
+runs.getRange('B13:F13').format.rowHeight=28;
+runs.getRange('B14:B17').values=[['Accuracy'],['Macro precision'],['Macro recall'],['Macro F1']];
+const cols=['E','F','G','H'];
+for(let i=0;i<4;i++) {
+ const row=14+i,c=cols[i];
+ runs.getRange(`C${row}:F${row}`).formulas=[[
+  `=AVERAGE(${c}6:${c}10)`,`=STDEV(${c}6:${c}10)`,
+  `=C${row}-$I$19*D${row}/SQRT(COUNT(${c}6:${c}10))`,
+  `=C${row}+$I$19*D${row}/SQRT(COUNT(${c}6:${c}10))`]];
+}
+runs.getRange('C14:F17').setNumberFormat('0.000000');
+runs.getRange('C14:F17').format.horizontalAlignment='right';
+runs.getRange('B19').values=[['95% t critical value (4 df)']];
+runs.getRange('I19').values=[[2.7764451051977987]];
+runs.getRange('I19').setNumberFormat('0.000000');
+runs.getRange('B21:H21').merge();note(runs,21,'Source: workbook_validation.json, calculated from MotionFedNet_results.xlsx. Intervals describe run variation under the stated independence assumption.',30);
+
+setup(summary,'Updated manuscript: audited results','F',28,21);
+summary.getRange('B:B').format.columnWidth=28;
+header(summary,5,'F',['UCF101 metric','Mean (%)','Sample SD (pp)','95% CI lower (%)','95% CI upper (%)']);
+summary.getRange('B5:F5').format.rowHeight=28;
+for(let i=0;i<4;i++) {
+ const r=6+i,src=14+i;
+ summary.getRange(`B${r}:F${r}`).formulas=[['B','C','D','E','F'].map(c=>`='Run metrics'!${c}${src}`)];
+}
+summary.getRange('C6:F9').setNumberFormat('0.00');
+summary.getRange('C6:F9').format.horizontalAlignment='right';
+header(summary,12,'D',['HMDB51 clean input','Value','Unit']);
+summary.getRange('B13:D15').values=[['Correct predictions',175,'records'],['Test records',180,'records'],['Macro F1',audit.hmdb_exact_paired[0].macro_f1,'%']];
+summary.getRange('B16').values=[['Accuracy']];summary.getRange('C16').formulas=[['=C13/C14*100']];summary.getRange('D16').values=[['%']];
+summary.getRange('C15:C16').setNumberFormat('0.00');
+header(summary,19,'D',['Membership experiment','Value','Unit']);
+summary.getRange('B20:D23').values=[['Samples',audit.attack.n,'records'],['AUC',audit.attack.roc_auc,'AUC'],['False positives',audit.attack.FP,'records'],['True negatives',audit.attack.TN,'records']];
+summary.getRange('B24').values=[['False-positive rate']];summary.getRange('C24').formulas=[['=C22/SUM(C22:C23)*100']];summary.getRange('D24').values=[['%']];
+summary.getRange('C24').setNumberFormat('0.00');
+summary.getRange('C13:C24').format.horizontalAlignment='right';
+summary.getRange('B26:F26').merge();note(summary,26,'Calculated from saved outputs. Independent model training and source separation of the 2,036 derived records are not established by these files.',30);
+summary.getRange('B28:F28').merge();note(summary,28,'Source: MotionFedNet_results.xlsx and the included audit JSON files. Model-comparison and ablation values remain descriptive in the original workbook.',30);
+
+setup(perturb,'Paired HMDB51 perturbation statistics','M',15,14);
+perturb.getRange('B:B').format.columnWidth=24;
+header(perturb,5,'M',['Condition','Paired records','b','c','Loss (pp)','Cohen dz','Wilcoxon W','Exact p','Holm p','95% CI lower (pp)','95% CI upper (pp)','Holm p < 0.05']);
+perturb.getRange('B5:M5').format.rowHeight=30;
+for (let i=0;i<paired.results.length;i++) {
+ const r=6+i,a=paired.results[i];
+ perturb.getRange(`B${r}:E${r}`).values=[[a.condition,a.n,a.b,a.c]];
+ perturb.getRange(`F${r}`).formulas=[[`=(D${r}-E${r})/C${r}*100`]];
+ perturb.getRange(`G${r}:L${r}`).values=[[a.cohen_dz_correctness_difference,a.wilcoxon_w,a.exact_wilcoxon_sign_randomization_p,a.holm_p,...a.paired_percentile_bootstrap_95_interval_pp]];
+ perturb.getRange(`M${r}`).formulas=[[`=J${r}<0.05`]];
+}
+perturb.getRange('C6:M10').format.horizontalAlignment='right';
+perturb.getRange('F6:H10').setNumberFormat('0.0000');
+perturb.getRange('I6:J10').setNumberFormat('0.000000');
+perturb.getRange('K6:L10').setNumberFormat('0.00');
+perturb.getRange('B12:M12').merge();note(perturb,12,'b = clean-correct/altered-wrong. c = clean-wrong/altered-correct. Positive loss means lower accuracy under the perturbation.',24);
+perturb.getRange('B13:M13').merge();note(perturb,13,'Source: paired_statistics.json. Paired percentile bootstrap: 100,000 replicates, NumPy PCG64 seed 20261219. Holm correction covers five contrasts.',24);
+perturb.getRange('B14:M14').merge();note(perturb,14,'For these binary correctness differences, exact signed-rank sign randomization and exact McNemar have the same p-value. Inference assumes independent record pairs.',24);
+
+setup(official,'Official UCF101 six-class splits','G',14,20);
+official.getRange('B:B').format.columnWidth=18;
+header(official,5,'G',['Official split','Training videos','Test videos','Unique videos','Shared video IDs','Shared group IDs']);
+official.getRange('B5:G5').format.rowHeight=28;
+for(let i=0;i<3;i++) {
+ const a=splits.splits[i],r=6+i;
+ official.getRange(`B${r}:D${r}`).values=[[a.official_split,a.train_videos,a.test_videos]];
+ official.getRange(`E${r}`).formulas=[[`=SUM(C${r}:D${r})`]];
+ official.getRange(`F${r}:G${r}`).values=[[a.shared_video_ids.length,a.shared_source_group_ids.length]];
+}
+official.getRange('C6:G8').format.horizontalAlignment='right';
+official.getRange('B10:G10').merge();note(official,10,'Each split uses the same 854 unique source videos. Zero overlap applies within each split. The three splits reuse the population.',28);
+official.getRange('B11:G11').merge();note(official,11,'These official lists are separate from the 406-record test evaluation. No measured three-split model performance is available in this package.',28);
+official.getRange('B13:G13').merge();note(official,13,'Source: official_split_audit.json and the archived UCF101 recognition split lists. The source URL is retained in that JSON.',28);
+
+wb.recalculate();
+// Verify a source edit changes the dependent summary, then restore it.
+const original=summary.getRange('C6').values[0][0];
+runs.getRange('D6').values=[[401]];wb.recalculate();
+const changed=summary.getRange('C6').values[0][0];
+if(!(changed<original))throw new Error('Source edit did not reach summary.');
+runs.getRange('D6').values=[[402]];wb.recalculate();
+const got=summary.getRange('C6').values[0][0];
+if(Math.abs(got-audit.ucf_run_summaries.accuracy.mean)>1e-10)throw new Error('Mean accuracy mismatch.');
+if(Math.abs(summary.getRange('D6').values[0][0]-audit.ucf_run_summaries.accuracy.sd)>1e-10)throw new Error('SD mismatch.');
+await fs.mkdir(outputDir,{recursive:true});
+for (const [s,last,row] of [[summary,'F',28],[runs,'I',22],[perturb,'M',15],[official,'G',14]]) {
+ const preview=await wb.render({sheetName:s.name,range:`A1:${last}${row}`,scale:1.6,format:'png'});
+ await fs.writeFile(path.join(outputDir,`${s.name.replaceAll(' ','_')}.png`),new Uint8Array(await preview.arrayBuffer()));
+}
+console.log((await wb.inspect({kind:'match',searchTerm:'#REF!|#DIV/0!|#VALUE!|#NAME\\?|#N/A|#NUM!|#NULL!|#SPILL!|#CALC!',options:{useRegex:true,maxResults:30},maxChars:2000})).ndjson);
+await (await SpreadsheetFile.exportXlsx(wb)).save(path.join(outputDir,'MotionFedNet_Updated_Paper_Audit.xlsx'));
+console.log('Exported updated-paper audit workbook.');
+
+
+# ============================================================================
+# FILE: document_editing/update_manuscript.py.txt
+# Technical manuscript updates before the final language pass
+# ============================================================================
+
+from pathlib import Path
+from copy import deepcopy
+from difflib import SequenceMatcher
+import re, json
+from docx import Document
+from docx.text.paragraph import Paragraph
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.enum.text import WD_COLOR_INDEX, WD_ALIGN_PARAGRAPH
+from docx.shared import RGBColor, Pt
+from lxml import etree
+
+ROOT=Path(__file__).resolve().parent
+BASE=ROOT/'baseline_manuscript.docx'
+d=Document(BASE); original=list(d.paragraphs)
+old_manifest=json.loads((ROOT.parent/'response_work/passages.json').read_text())['passages']
+passages={k:original[v['paragraph_index']] for k,v in old_manifest.items()}
+for part in d.part.package.parts:
+    if hasattr(part,'element'):
+        for h in part.element.xpath('.//w:highlight'): h.getparent().remove(h)
+
+def write(p,text):
+    assert not p._p.xpath('.//m:oMath|.//w:drawing|.//w:hyperlink')
+    before=re.findall(r'\s+|\S+',p.text); after=re.findall(r'\s+|\S+',text)
+    rp=deepcopy(p.runs[0]._r.rPr) if p.runs else None
+    for ch in list(p._p):
+        if ch.tag!=qn('w:pPr'): p._p.remove(ch)
+    for tag,a,b,c,e in SequenceMatcher(None,before,after,autojunk=False).get_opcodes():
+        text=''.join(after[c:e])
+        if not text: continue
+        r=p.add_run(text)
+        if rp is not None: r._r.insert(0,deepcopy(rp))
+        if tag!='equal' and text.strip(): r.font.highlight_color=WD_COLOR_INDEX.YELLOW
+    return p
+
+def replace(i,text,key=None):
+    p=write(original[i],text)
+    if key: passages[key]=p
+    return p
+
+def insert(after,text,key,template=19):
+    node=OxmlElement('w:p'); after._p.addnext(node)
+    p=Paragraph(node,after._parent)
+    if original[template]._p.pPr is not None: node.append(deepcopy(original[template]._p.pPr))
+    if original[template].runs:
+        r=p.add_run();r._r.insert(0,deepcopy(original[template].runs[0]._r.rPr))
+    write(p,text);p.paragraph_format.keep_with_next=False
+    passages[key]=p
+    return p
+
+replace(8,'MotionFedNet combines a 3D convolutional backbone, a Temporal Transformer and cross-attention fusion with FedProx optimization for federated human motion recognition. The six-class UCF101 allocation contains 1,426 training, 204 validation and 406 test records. Five seeded evaluations yield 99.11 ± 0.13% accuracy and 99.01 ± 0.10% macro F1. The nominal 95% t interval for mean accuracy is 98.95–99.28%. The six-class HMDB51 baseline gives 175/180 correct decisions (97.22%). Paired tests with correction across five perturbations identify degradation under frame dropout (Holm p = 0.016309) and low illumination (p = 0.001106). Descriptive component comparisons favour cross-attention and FedProx. Batch-one latency is 48.20 ms on an NVIDIA RTX 4090, and the 25-round communication summary totals 15.76 GB in both directions. Membership-attack AUC 1.000 indicates disclosure risk. The contribution is an experimental systems analysis of recognition, optimization and operational cost.','abstract')
+replace(29,'RQ1 concerns the recognition difference between cross-attention and concatenation. RQ2 concerns the FedAvg–FedProx difference at a fixed local training budget and measured client distribution. The component summaries address these questions descriptively through mean accuracy and macro F1. RQ3 relates recognition to latency and energy as client count changes. The six-class UCF101 and HMDB51 tasks are analysed separately because their action labels differ.','research_questions')
+replace(33,'The pipeline in Fig. 1 comprises decoding, temporal sampling, preprocessing, feature extraction, temporal modelling, fusion, classification and federated optimization. Each video is uniformly sampled to 16 RGB frames, with spacing determined by its native length. This input-sampling operation is distinct from temporal pooling inside the backbone. The sensitivity grid spans 8–24 frames; the eight-frame panels illustrate preprocessing.','sampling')
+replace(43,'Dense optical flow is calculated between frames to visualize motion in the preprocessing examples. The recognition network receives three RGB channels. The flow objective combines brightness consistency and spatial smoothness.','rgb_flow')
+replace(83,'Training spans 25 communication rounds with three local epochs per participating client per round, giving 75 local epochs for a client participating in every round. Training and validation loss and accuracy are monitored throughout each run. Equation (17) describes a loss-change criterion for assessing convergence; the run budget is fixed at 75 local epochs.','training_budget')
+replace(93,'The architecture uses feedforward width 1024, fusion width 256 and dropout 0.5. Training uses batch size one, learning rate 0.0005, five clients, 25 communication rounds, three local epochs per round and FedProx μ = 0.01. Runs 1–5 use random seeds 42, 123, 2024, 3407 and 5678, respectively. The input contains 16 uniformly sampled RGB frames. The computational environment comprises Python 3.10, PyTorch 2.1 and an NVIDIA RTX 4090 with 24 GB memory.','configuration')
+
+# Replace an unsupported fixed backbone reduction with the existing general layer-time notation.
+ns={'m':'http://schemas.openxmlformats.org/officeDocument/2006/math'}
+def temporal_subscript():
+    s=OxmlElement('m:sSub')
+    for name,value in [('m:e','T'),('m:sub','l')]:
+        e=OxmlElement(name);r=OxmlElement('m:r');rp=OxmlElement('w:rPr')
+        h=OxmlElement('w:highlight');h.set(qn('w:val'),'yellow');rp.append(h);r.append(rp)
+        t=OxmlElement('m:t');t.text=value;r.append(t);e.append(r);s.append(e)
+    return s
+fractions=original[54]._p.xpath('.//m:oMath')[0].xpath('.//m:f',namespaces=ns)
+assert len(fractions)==1
+f=fractions[0];f.getparent().replace(f,temporal_subscript())
+m=original[55]._p.xpath('.//m:oMath')[0]
+runs=m.findall(qn('m:r'));assert len(runs)==4
+for r in runs[1:]: m.remove(r)
+m.append(temporal_subscript())
+passages['temporal_definition']=original[55]
+
+replace(108,'UCF101 contains 13,320 source videos and 101 action classes [22]. The six selected classes are Archery, Biking, BandMarching, Bowling, CricketBowling and FieldHockeyPenalty; spaced display labels are used in the tables and plots, with Field Hockey abbreviating FieldHockeyPenalty. The Kaggle distribution [36] contains 854 source-video identifiers for these classes, allocated as 638 training, 106 validation and 110 test videos in its CSV manifests. Table 1 describes the experimental allocation of 2,036 records, including augmented samples or extracted clips: 1,426 training, 204 validation and 406 test entries. The same 406 test record identifiers are evaluated in each of five runs, giving 2,030 record–run decisions. The six preprocessing examples contain 797 frames.','source_counts')
+replace(109,'The Source Filename field in Dataset_Client contains six example filenames. Source-video and class/source-group identifiers are audited separately from these examples. The Kaggle six-class manifests have no exact video identifier shared across partitions, while 77 class/source-group identifiers occur in both training and testing. The official recognition lists [22] give 613/241 training/test videos for split 1, 613/241 for split 2 and 618/236 for split 3. Each protocol covers the same 854 source videos and has zero shared training/test video or source-group identifiers. This separation is checked within each split; the three protocols reuse the source-video population.','official_splits')
+replace(112,'Client training sizes are 285, 284, 285, 286 and 286, summing to 1,426. Jensen–Shannon divergence from the pooled class distribution is 0.00000219–0.00001406 bits (Table 2), describing nearly identical label proportions across clients. This near-IID allocation provides the distributional context for interpreting the FedAvg–FedProx comparison.','client_distribution')
+replace(117,'Accuracy is correct predictions / 406 × 100 for each UCF101 run. Final mean and sample SD are calculated across five runs using the n − 1 variance denominator. For a one-versus-rest class event, precision = TP/(TP + FP), recall = TP/(TP + FN), F1 = 2TP/(2TP + FP + FN), and FAR = FP/(FP + TN). Macro metrics average class quantities without support weighting. Pooled metrics first aggregate confusion counts, whereas run summaries calculate each metric before averaging. A nominal 95% t interval for a five-run mean is x̄ ± t_(0.975,4)s/√5; it describes variation across training runs. Wilson intervals describe uncertainty in individual test proportions.','statistical_units')
+replace(119,'Paired percentile bootstrap intervals resample the 180 matched HMDB51 record pairs with replacement 100,000 times, using NumPy PCG64 seed 20261219 and the 2.5th and 97.5th percentiles [39]. Multinomial draws of the observed −1/0/1 differences give the same bootstrap distribution for their mean. This seed controls statistical resampling. Intervals are pointwise 95% intervals, and Holm correction controls the test family across the five perturbation contrasts. The paired-record calculations and five-run summaries use different statistical units.','bootstrap_method')
+replace(145,'Figure 13 presents one 75-epoch training/validation trajectory, ending at 99.50% training accuracy, 99.10% validation accuracy, training loss 0.0179 and validation loss 0.0265. Each run monitors these four quantities over the training budget. Figure 14 summarizes 25 communication rounds and ends at 99.12% accuracy and loss 0.012. These optimization-monitoring summaries are distinct from the held-out test-count calculation. Three local epochs in each of 25 rounds correspond to 75 local epochs for a continuously participating client.','trajectory')
+replace(153,'Table 6 summarizes the model comparisons. Approximate mean accuracies are 85.20% for C3D, 96.40% for STA-C3DL, 97.00% for 3D-CNN + Transformer, 96.80% for Fed-LSTM-GRU and 98.64% for FedHMR-Net. MotionFedNet has count-based mean accuracy 99.11%. The descriptive difference from FedHMR-Net is approximately 0.47 percentage points in accuracy and 0.62 points in macro F1; mean latency differs by 5.60 ms. These summaries provide context for recognition and execution cost.','comparison')
+replace(154,'Table 6. Descriptive model summaries with nominal 95% t intervals in brackets','comparison_caption')
+replace(157,'Fig. 15. Descriptive model means and sample SDs (Table 6).','comparison_figure')
+replace(165,'Confusion_Predictions and ROC_PR_Probabilities contain the same 2,030 unique record/run keys. Labels agree with the test allocation, each probability argmax agrees with the saved prediction, and the maximum probability-sum discrepancy is 0.000002. Recalculated pooled one-versus-rest AUCs are 0.999973–0.999988, with average precision matching Table 8. These checks verify internal consistency of the exported values. Near-perfect ranking can coexist with incorrect argmax decisions because AUC summarizes rankings across thresholds.','probability_checks')
+replace(171,'Fig. 19. Precision–recall summaries from the saved class-probability records.','pr_caption')
+replace(173,'The approximate ablation accuracies in Table 9 are 91.40% for the CNN alone, 93.80% for the Transformer alone, 96.20% without cross-attention, 97.10% without FedProx and 97.80% without augmentation. Relative to the full-model summary of approximately 99.12%, the descriptive differences are 7.72, 5.32, 2.92, 2.02 and 1.32 percentage points. The count-based recognition result in Table 5 is 99.11 ± 0.13%; Table 9 preserves the separate component summaries. Removing a branch changes both representation and capacity, whereas the concatenation ablation concerns information exchange between branches.','ablation')
+replace(174,'Table 9. Descriptive ablation summaries with nominal t intervals','ablation_caption')
+replace(177,'Fig. 20. Descriptive ablation means and sample SDs for accuracy, macro F1 and FAR.','ablation_figure')
+replace(178,'Latency measurement uses batch size one, 100 warm-up iterations and 1,000 measured iterations timed with time.perf_counter(). The measurement covers preprocessing, 3D-CNN, Transformer, cross-attention, classification and federated orchestration. The mean is 48.20 ms with summary SD 1.18 ms on the RTX 4090. Table 10 stage means sum to 48.20 ms, including 3.80 ms for orchestration; the listed preprocessing and model stages total 44.40 ms. The backbone contributes 18.60 ms (38.59%), while the Transformer and cross-attention contribute 17.50 ms (36.31%). These costs explain why the fusion contrast is relevant to the recognition–latency tradeoff. Stage variances and covariances jointly determine the variance of the total.','timing_protocol')
+replace(182,'Fig. 21. End-to-end model timing summaries and MotionFedNet stage timings; error bars show sample SDs.','timing_caption')
+replace(183,'The communication summary contains 122 client–round records: 22 rounds with five participants and three rounds with four. Upload and download totals average 630.51 MB per round. Multiplying this rounded mean by 25 gives 15.76275 GB, agreeing with the tabulated total of 15.76279 GB within rounding. The total corresponds to approximately 129.20 MB of bidirectional traffic per participating client–round. The lower traffic in four-participant rounds follows from the reduced number of model exchanges.','communication')
+replace(188,'Figure 23 projects eight feature columns for 406 UCF101 test identifiers after standardization, using perplexity 30, PCA initialization, automatic learning rate, 1,000 iterations and random state 42. This state controls the projection, independently of the five training seeds. The two-dimensional display summarizes the geometry of the exported features.','tsne')
+p=insert(original[192],'The perturbation protocol evaluates the same 180 test identifiers under six conditions: clean input; brightness factor 1.3; Gaussian blur with a 5 × 5 kernel and σ = 1.0; dropout of 20% of sampled frames; H.264 compression at CRF 28; and low illumination with brightness factor 0.4. The clean and altered outcomes are paired by identifier and true class before statistical analysis.','corruption_protocol',192)
+replace(224,'The Privacy_Attacks worksheet contains 100 members and 100 nonmembers. Continuous attack scores give AUC 1.000; threshold 0.5 reproduces TP/FN/TN/FP = 100/0/83/17, giving 91.50% accuracy, 85.47% precision, 100% recall, 92.17% F1 and 17% false-positive rate. Complete ranking separation and false positives at one threshold are compatible because threshold choice determines the operating point. Membership prevalence is 50% in this sample. The attack outcome measures disclosure, independently of FedProx optimization.','privacy')
+replace(229,'The power-measurement protocol samples NVIDIA Management Library (NVML) readings every 100 ms. For each execution interval, energy in Wh is interval-average power in W multiplied by runtime in seconds and divided by 3,600. Table 16 summarizes runtime, mean power, energy and accuracy over five repetitions for 1, 2, 3, 5, 8 and 10 clients. From one to ten clients, runtime falls from 410.34 to 88.20 s, a 4.65-fold speedup and 46.52% parallel efficiency, while energy rises from 12.30 to 17.71 Wh (43.98%). From five to ten clients, runtime falls by 25.06%, energy rises by 36.44% and mean accuracy falls by 0.52 points. Thus, five clients give an observed compromise between recognition and resource cost. Mean energy is calculated from each paired power/runtime interval; multiplying separately averaged power and runtime can differ because of covariance.','power_protocol')
+replace(235,'The component contrasts address G1. The approximate accuracy differences from the full-model ablation summary are 7.72 percentage points for the CNN alone, 5.32 for the Transformer alone and 2.92 for concatenation without cross-attention. ViViT [19] represents video through spatiotemporal tokens and factorized spatial/temporal Transformer operations. MotionFedNet combines convolutional features with temporal attention and exchanges information between branches. The descriptive component pattern is consistent with complementary local features and temporal context. Single-stream contrasts combine representation and capacity effects, whereas the concatenation contrast directly concerns the fusion procedure.','discussion_1')
+replace(236,'Video Swin [21] introduces locality into video attention, while MViT [20] builds a hierarchy that reduces spatial resolution and increases channel capacity. These mechanisms explain the relationship between token organization and computational cost. In MotionFedNet, the Transformer and cross-attention contribute 17.50 ms, or 36.31% of the inclusive latency. The 2.92-point descriptive fusion contrast must therefore be considered alongside the cost of attention. VideoMAE [30] instead emphasizes masked self-supervised pretraining, which improves representation learning by exploiting incomplete video observations. Together, these methods distinguish architectural organization, pretraining and feature fusion as separate sources of recognition behaviour.','discussion_2')
+replace(237,'The optimization results address G2. FedAvg [8] aggregates local updates, FedProx [11] penalizes movement from the current global parameters, and SCAFFOLD [32] uses control variates to correct client drift. The approximate 2.02-point contrast between FedProx and FedAvg is consistent with regularization of local optimization. Client label divergences of 0.00000219–0.00001406 bits place this comparison within a nearly identical label-proportion allocation. The result therefore concerns optimization in this balanced-client setting. SCAFFOLD provides a contrasting mechanism for understanding drift correction, while the measured comparison here concerns FedAvg and FedProx.','discussion_3')
+replace(238,'The HMDB51 contrasts link appearance quality and temporal continuity to recognition. Low illumination and frame dropout retain evidence of degradation after Holm correction, with accuracy losses of 9.44 and 8.33 points and paired d_z values of 0.2869 and 0.2288. Reduced brightness weakens visual feature contrast, while missing frames alter temporal evidence; these mechanisms provide plausible interpretations of the observed pattern. The paired loss intervals quantify the magnitude of degradation. Wilcoxon sign randomization and exact McNemar coincide for these binary differences, giving equivalent statistical descriptions. UCF101 and HMDB51 outcomes describe their respective six-class tasks.','discussion_4')
+replace(239,'G3 and G4 concern different operational outcomes. Increasing client count from five to ten reduces elapsed time by 25.06%, increases energy by 36.44% and lowers approximate mean accuracy by 0.52 points. Five clients thus provide an observed recognition–resource compromise. The communication total of 15.76 GB reflects bidirectional model exchange over 25 rounds. Membership AUC 1.000 indicates complete ranking separation within the attack sample; the 17% false-positive rate at threshold 0.5 describes its operating point. Recognition, runtime, energy and membership disclosure consequently measure distinct aspects of system behaviour.','discussion_5')
+replace(241,'Reproducibility material comprises the prediction workbook, its SHA-256 identity, the Kaggle source CSVs, the calculation scripts and the three official UCF101 split manifests [22, 36]. The workbook identifies the numerical input for recognition, probability, perturbation and membership-score calculations. The official manifests contain original-video paths, class indices and class/source-group identifiers. Counts and zero within-split training/test overlap can be recalculated from the archived recognition lists.','repro_evidence')
+replace(242,'Runs 1–5 use seeds 42, 123, 2024, 3407 and 5678 and checkpoint names MotionFedNet_Run1.pth through MotionFedNet_Run5.pth. Training monitors loss and accuracy on training and validation records over the 75-local-epoch budget. A complete prediction export identifies the model, run, test record, true class, predicted class and six class probabilities. Five evaluations of the same 406 identifiers give 2,030 predictions per model. The statistical bootstrap seed 20261219 and t-SNE random state 42 control separate post-processing operations.','repro_boundary')
+p=insert(original[242],'Code availability. Code repository URL: ____________________','code_url',242)
+for r in p.runs:
+    if '____________________' in r.text:
+        # Isolate the requested blank; only this part uses blue text.
+        text=r.text; prefix,blank=text.split('____________________',1)
+        r.text=prefix;r.font.color.rgb=RGBColor(0,0,0)
+        nr=p.add_run('____________________');nr.font.name='Palatino Linotype';nr.font.size=Pt(10)
+        nr.font.color.rgb=RGBColor(0,0,255);nr.font.underline=True;nr.font.highlight_color=None
+        assert not blank
+
+# Consolidate the complete limitation/future-work statement after the conclusion.
+limits=('Six-class, near-IID findings have unverified parent-video separation.\n'
+        'Training reproduction and model significance need matched run records.\n'
+        'Future work should cover official splits, all classes and heterogeneity.\n'
+        'DP and secure aggregation are absent; hardware validation is further work.')
+for i in [243,244,245]: original[i]._p.getparent().remove(original[i]._p)
+for key in ['limitations_heading','limitations_1','limitations_2']: passages.pop(key,None)
+p=insert(original[247],'7 Limitations and future work','limitations_heading',246)
+p.paragraph_format.keep_with_next=True
+p=insert(p,limits,'limitations_compact',19)
+p.paragraph_format.alignment=WD_ALIGN_PARAGRAPH.LEFT
+p.paragraph_format.first_line_indent=Pt(0);p.paragraph_format.keep_together=True
+
+d.core_properties.author='Desa Uma Vishweshwar; M Shanmugam'
+d.core_properties.last_modified_by='Desa Uma Vishweshwar; M Shanmugam'
+d.core_properties.comments=''
+assert len(d.inline_shapes)==34 and len(d.tables)==18
+assert len(d._element.xpath('.//m:oMath'))==60
+assert all([[c.text for row in t.rows for c in row.cells] for t in d.tables][i]==[[c.text for row in t.rows for c in row.cells] for t in Document(BASE).tables][i] for i in range(18))
+# Configuration table is updated without changing any result table.
+table=d.tables[4]
+write(table.cell(2,0).paragraphs[0],'Run seeds (runs 1–5)')
+write(table.cell(2,1).paragraphs[0],'42, 123, 2024, 3407, 5678')
+write(table.cell(3,0).paragraphs[0],'Clients / communication rounds')
+write(table.cell(4,0).paragraphs[0],'Training budget per participating client')
+write(table.cell(4,1).paragraphs[0],'25 rounds × 3 local epochs = 75 local epochs')
+write(table.cell(5,0).paragraphs[0],'FedProx μ / learning rate / local epochs')
+write(table.cell(6,0).paragraphs[0],'Dropout / uniformly sampled RGB frames')
+write(table.cell(7,0).paragraphs[0],'Training and inference batch / accelerator')
+for row in table.rows:
+    for cell in row.cells:
+        for par in cell.paragraphs: par.paragraph_format.keep_with_next=False
+d.save(ROOT/'MotionFedNet_Analytical_Highlighted.docx')
+manifest={'baseline':str(BASE),'comparison_basis':'Current-round changes against manuscript version 3.',
+ 'passages':{k:{'text':p.text,'paragraph_index':next(i for i,q in enumerate(d.paragraphs) if q._p is p._p)} for k,p in passages.items()}}
+(ROOT/'passages.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
+print('Built manuscript:',len(d.paragraphs),'paragraphs; 34 images, 18 tables, 60 native math objects.')
+
+
+# ============================================================================
+# FILE: document_editing/polish.py.txt
+# Final manuscript language pass
+# ============================================================================
+
+from pathlib import Path
+from copy import deepcopy
+from difflib import SequenceMatcher
+from bisect import bisect_right
+import json,re
+from docx import Document
+from docx.oxml.ns import qn
+from docx.enum.text import WD_COLOR_INDEX
+
+ROOT=Path(__file__).resolve().parent
+d=Document(ROOT/'baseline_manuscript.docx')
+paragraphs=list(d.paragraphs)
+
+def change(p,text):
+    assert not p._p.xpath('.//m:oMath|.//w:drawing|.//w:hyperlink')
+    before=p.text
+    spans=[];position=0
+    for r in p.runs:
+        spans.append((position,position+len(r.text),deepcopy(r._r.rPr)))
+        position+=len(r.text)
+    assert position==len(before)
+    bt=re.findall(r'\s+|\S+',before);at=re.findall(r'\s+|\S+',text)
+    offsets=[0]
+    for t in bt:offsets.append(offsets[-1]+len(t))
+    for node in list(p._p):
+        if node.tag!=qn('w:pPr'):p._p.remove(node)
+    def add(s,rp,mark=False):
+        if not s:return
+        r=p.add_run(s)
+        if rp is not None:r._r.insert(0,deepcopy(rp))
+        if mark and s.strip():r.font.highlight_color=WD_COLOR_INDEX.YELLOW
+    for tag,a,b,c,e in SequenceMatcher(None,bt,at,autojunk=False).get_opcodes():
+        chunk=''.join(at[c:e])
+        if tag=='equal':
+            start,end=offsets[a],offsets[b]
+            for lo,hi,rp in spans:
+                left,right=max(start,lo),min(end,hi)
+                if right>left:add(before[left:right],rp)
+        elif chunk:add(chunk,spans[0][2] if spans else None,True)
+
+edits={
+8:'MotionFedNet combines a 3D convolutional backbone, a Temporal Transformer and cross-attention fusion with FedProx optimization for federated human motion recognition. The six-class UCF101 evaluation uses 1,426 training, 204 validation and 406 test records. Five runs with different random seeds give 99.11 ± 0.13% accuracy and 99.01 ± 0.10% macro F1. The nominal 95% t interval for mean accuracy is 98.95–99.28%. The six-class HMDB51 baseline gives 175/180 correct predictions (97.22%). Paired tests corrected for five perturbations identify degradation under frame dropout (Holm p = 0.016309) and low illumination (p = 0.001106). Descriptive component comparisons favour cross-attention and FedProx. Latency at batch size one is 48.20 ms on an NVIDIA RTX 4090, and bidirectional communication over 25 rounds totals 15.76 GB. Membership-attack AUC 1.000 indicates disclosure risk. The study examines recognition, federated optimization and operational cost within a single experimental system.',
+12:'Federated learning trains models across clients while raw data remain local [8]. Model updates can still expose information, so recognition, optimization and privacy require separate evaluation. Sensor-based and personalized HAR methods [3, 9, 10, 18, 27] address related problems, whereas video recognition also requires temporal sampling and computationally demanding spatiotemporal feature extraction. Non-IID client distributions can lead to different local optimization paths. FedProx penalizes movement away from the current global model [11]; its effect depends on client distributions, local training and the proximal coefficient.',
+17:'MotionFedNet is an experimental systems investigation of convolution–attention fusion under federated optimization. It examines how model components, client distributions and computational cost relate to recognition and membership exposure. Its contribution lies in this combined analysis of established convolution, attention and optimization methods.',
+19:'G1 — Contribution of fusion. Convolution–attention video models [6, 14, 17] combine local features with temporal context. Within a federated implementation, the effect of cross-attention must be distinguished from the effect of using two streams. The question is whether cross-attention improves recognition over concatenation with the same data allocation and training budget.',
+20:'G2 — Interpretation of federated optimization. FedAvg, FedProx and SCAFFOLD address aggregation and client drift through different mechanisms [8, 11, 32]. Interpreting the benefit of a proximal penalty requires information about client distributions and local training. The FedAvg–FedProx comparison is therefore examined alongside the measured divergence in client label distributions.',
+21:'G3 — Operational cost. Accuracy alone does not determine the practical value of a video-recognition system. Temporal attention, client participation and model exchange add computational and communication costs. The question is how recognition changes with latency, traffic, runtime and total energy in the measurement environment.',
+22:'G4 — Privacy interpretation. Keeping raw video at clients does not ensure that model information conceals training membership [3, 34]. Membership exposure must therefore be assessed separately from recognition and federated optimization. The question is whether the evaluated attack distinguishes training members from nonmembers.',
+24:'C1 addresses G1 by comparing the complete model, single-stream variants and concatenation. These descriptive comparisons examine the contribution of fusion within the integrated system.',
+25:'C2 addresses G2 by examining the FedAvg–FedProx comparison alongside client training sizes and Jensen–Shannon label divergence. This relates the optimization results to the heterogeneity of the client data.',
+26:'C3 addresses G3 through processing-stage timings, bidirectional communication totals, and runtime and energy measurements across client counts. The analysis compares configurations in terms of speed, recognition and energy use.',
+27:'C4 addresses G4 through membership scores, decision thresholds and false-positive rates. It assesses disclosure separately from recognition, latency and local storage of raw video.',
+28:'1.3 Evaluation questions',
+33:'The pipeline in Fig. 1 includes decoding, temporal sampling, preprocessing, feature extraction, temporal modelling, fusion, classification and federated optimization. Each video is uniformly sampled to 16 RGB frames, with spacing determined by its original length. Frame sampling at the input differs from temporal pooling within the backbone. The sensitivity study uses 8–24 frames; the eight-frame panels illustrate preprocessing.',
+48:'A 3D convolutional backbone processes each clip. Its convolutions combine neighbouring frames and spatial locations to extract local motion and appearance features.',
+53:'A temporal sequence extracted from the feature maps represents changes over time.',
+56:'A Temporal Transformer models long-range temporal dependencies. It projects the sequence into query, key and value representations for attention.',
+59:'Self-attention models relationships across the time steps.',
+61:'Here, d_k is the query/key width, K_aᵀ is the transposed key matrix and B_pos is the positional attention bias.',
+62:'Residual connections and feedforward layers produce the temporal representation.',
+64:'LayerNorm normalizes the feature distributions, FFN denotes the feedforward network, and f_t is the temporal embedding.',
+65:'Cross-attention combines spatial and temporal information by allowing spatial features to attend to temporal context.',
+67:'Q_s is the spatial query matrix, and K_t and V_t are the temporal key and value matrices. A_st is the spatial-to-temporal attention output.',
+68:'The reverse operation allows temporal features to attend to spatial representations.',
+71:'The outputs of both attention branches are combined before classification.',
+74:'The classification head uses the fused features to predict the action class.',
+77:'FedProx adds a penalty for the difference between local parameters and the current global model. The proximal term in Eq. (15) controls local optimization drift; privacy exposure is evaluated separately.',
+82:'Here, n_k is the number of training records at client k, S_r is the set of participating clients, and θ_k^(r+1) is the updated client model. The denominator sums training sizes across participating clients.',
+92:'Architecture and training settings',
+94:'Tensor dimensions and attention',
+108:'UCF101 contains 13,320 source videos and 101 action classes [22]. The six selected classes are Archery, Biking, BandMarching, Bowling, CricketBowling and FieldHockeyPenalty. Tables and plots use spaced class names and abbreviate FieldHockeyPenalty to Field Hockey. The Kaggle distribution [36] contains 854 source-video identifiers for these classes: 638 training, 106 validation and 110 test videos in its CSV lists. Table 1 describes the experimental allocation of 2,036 records, including augmented samples or extracted clips: 1,426 training, 204 validation and 406 test entries. Evaluating the same 406 test identifiers in five runs gives 2,030 predictions. The six preprocessing examples contain 797 frames.',
+109:'The Source Filename field in Dataset_Client contains six example filenames. Video identifiers and class/source-group identifiers are checked separately. The Kaggle lists for the six classes share no exact video identifier across partitions, but 77 class/source-group identifiers occur in both training and testing. The official recognition lists [22] contain 613/241 training/test videos for split 1, 613/241 for split 2 and 618/236 for split 3. Each split covers the same 854 source videos, with no training/test overlap in video or source-group identifiers within that split. The three splits reuse the same source-video population.',
+112:'The five clients contain 285, 284, 285, 286 and 286 training records, totalling 1,426. Jensen–Shannon divergence from the pooled class distribution is 0.00000219–0.00001406 bits (Table 2), indicating nearly identical label proportions across clients. The FedAvg–FedProx comparison therefore represents a near-IID allocation of class labels.',
+140:'Figures 8–10 illustrate feature and attention representations, while the component comparisons quantify the effect of fusion. Figure 11 and the trajectories in Fig. 12 describe foreground extraction from example recordings. Mean foreground areas range from 92 pixels for Cricket Bowling to 2,786 pixels for Bowling. These measurements describe image area, rather than optimization loss or the cause of recognition errors.',
+145:'Figure 13 presents one 75-epoch training and validation trajectory, ending at 99.50% training accuracy, 99.10% validation accuracy, training loss 0.0179 and validation loss 0.0265. Each run monitors these four quantities during training. Figure 14 summarizes 25 communication rounds and ends at 99.12% accuracy and loss 0.012. These training measurements are separate from the held-out test results. Three local epochs in each of 25 rounds give 75 local epochs for a client participating in every round.',
+153:'Table 6 compares the models. Approximate mean accuracies are 85.20% for C3D, 96.40% for STA-C3DL, 97.00% for 3D-CNN + Transformer, 96.80% for Fed-LSTM-GRU and 98.64% for FedHMR-Net. MotionFedNet gives 99.11% mean accuracy when calculated from the saved predictions. Its descriptive differences from FedHMR-Net are approximately 0.47 percentage points in accuracy, 0.62 points in macro F1 and 5.60 ms in mean latency. The comparison relates recognition performance to execution cost.',
+173:'The approximate ablation accuracies in Table 9 are 91.40% for the CNN alone, 93.80% for the Transformer alone, 96.20% without cross-attention, 97.10% without FedProx and 97.80% without augmentation. Relative to the full-model summary of approximately 99.12%, the descriptive differences are 7.72, 5.32, 2.92, 2.02 and 1.32 percentage points. The result calculated from saved recognition predictions in Table 5 is 99.11 ± 0.13%; Table 9 contains the separate component summaries. Removing a branch changes representation and capacity, while the concatenation ablation examines information exchange between branches.',
+178:'Latency is measured at batch size one using time.perf_counter(), with 100 warm-up iterations followed by 1,000 measured iterations. The measurement covers preprocessing, 3D-CNN, Transformer, cross-attention, classification and federated orchestration. Mean latency is 48.20 ms with SD 1.18 ms on the RTX 4090. The stage means in Table 10 sum to 48.20 ms, including 3.80 ms for orchestration; preprocessing and model stages total 44.40 ms. The backbone accounts for 18.60 ms (38.59%), while the Transformer and cross-attention account for 17.50 ms (36.31%). The recognition benefit of fusion must therefore be considered alongside its computational cost. The variance of the total depends on the stage variances and covariances.',
+188:'Figure 23 projects eight feature columns for 406 UCF101 test identifiers after standardization. The settings are perplexity 30, PCA initialization, automatic learning rate, 1,000 iterations and random state 42. This random state controls the projection independently of the training seeds. The two-dimensional plot summarizes the distribution of the exported features.',
+192:'The HMDB51 evaluation uses Brush Hair, Cartwheel, Catch, Chew, Clap and Climb, with 30 test records per class. Figures 24–28 illustrate preprocessing for these actions. Because the selected actions differ from those in UCF101, the two dataset accuracies describe different recognition tasks.',
+236:'The component comparisons address G1. Approximate accuracy differences from the full-model ablation summary are 7.72 percentage points for the CNN alone, 5.32 for the Transformer alone and 2.92 for concatenation without cross-attention. ViViT [19] represents video through spatiotemporal tokens and factorized spatial/temporal Transformer operations. MotionFedNet combines convolutional features with temporal attention and exchanges information between branches. The descriptive results are consistent with local features and temporal context providing complementary information. Single-stream comparisons involve changes in both representation and capacity, while the concatenation comparison examines the fusion procedure.',
+237:'Video Swin [21] uses local attention, while MViT [20] progressively reduces spatial resolution and increases channel capacity. Both designs relate token organization to computational cost. In MotionFedNet, the Transformer and cross-attention account for 17.50 ms, or 36.31% of total latency. The descriptive 2.92-point accuracy difference for fusion must therefore be considered alongside the cost of attention. VideoMAE [30] uses masked self-supervised pretraining to learn representations from incomplete video observations. These methods illustrate different roles for network structure, pretraining and feature fusion in video recognition.',
+238:'The optimization results address G2. FedAvg [8] aggregates local updates, FedProx [11] penalizes movement from the current global parameters, and SCAFFOLD [32] uses control variates to correct client drift. The approximate 2.02-point difference between FedProx and FedAvg is consistent with regularization of local optimization. Client label divergences of 0.00000219–0.00001406 bits indicate nearly identical label proportions, placing this comparison in a near-IID setting. SCAFFOLD offers a different approach to drift correction; the measured comparison here concerns FedAvg and FedProx.',
+239:'The HMDB51 results relate recognition to appearance quality and temporal continuity. Low illumination and frame dropout remain significant after Holm correction, with accuracy losses of 9.44 and 8.33 points and paired d_z values of 0.2869 and 0.2288. Reduced brightness weakens visual contrast, while missing frames remove temporal information; these mechanisms offer plausible explanations for the observed losses. Paired confidence intervals quantify the size of those losses. Wilcoxon sign randomization and exact McNemar give equivalent results for the binary correctness differences. UCF101 and HMDB51 are interpreted within their respective six-class tasks.',
+240:'G3 and G4 concern operational cost and membership exposure. Increasing client count from five to ten reduces runtime by 25.06%, increases energy by 36.44% and lowers approximate mean accuracy by 0.52 points. Five clients therefore give an observed balance between recognition and resource use. Bidirectional communication totals 15.76 GB over 25 rounds. Membership AUC 1.000 indicates complete score separation within the attack sample, while the 17% false-positive rate at threshold 0.5 describes one operating point. Recognition, runtime, energy and membership disclosure measure different aspects of the system.',
+242:'The reproducibility files include the prediction workbook, its SHA-256 checksum, the Kaggle source CSVs, calculation scripts and the three official UCF101 split lists [22, 36]. The workbook contains the inputs for recognition, probability, perturbation and membership-score calculations. The official lists contain original-video paths, class indices and class/source-group identifiers. Their video counts and absence of training/test overlap within each split can be checked from the archived recognition lists.',
+243:'Runs 1–5 use seeds 42, 123, 2024, 3407 and 5678, with checkpoints named MotionFedNet_Run1.pth through MotionFedNet_Run5.pth. Training and validation loss and accuracy are monitored over 75 local epochs. The prediction-export fields are model, run, test record, true class, predicted class and six class probabilities. Five evaluations of the same 406 identifiers give 2,030 predictions per model. Bootstrap seed 20261219 and t-SNE random state 42 control separate post-processing steps.',
+246:'MotionFedNet evaluates convolution–attention fusion under federated optimization. The UCF101 predictions give 99.11 ± 0.13% accuracy across five runs, and the HMDB51 baseline gives 175/180 correct predictions (97.22%). Corrected paired tests identify degradation under frame dropout and low illumination; effect sizes and bootstrap intervals quantify those losses. Descriptive component summaries favour cross-attention and FedProx. Increasing client count reduces runtime at greater energy cost, while the membership experiment indicates disclosure risk. The study relates recognition, optimization and operational behaviour for the selected classes. Source videos, derived records and repeated predictions remain distinct units of analysis.',
+248:'Source-video separation remains unverified in this six-class, near-IID study.\nIndependent training reproduction and model comparisons require run records.\nFurther work should cover official splits, all classes and non-IID clients.\nDP and secure aggregation are absent; hardware validation is also needed.'
+}
+for index,text in edits.items():change(paragraphs[index],text)
+
+# Edit prose beside native equations without altering any equation object.
+run_edits={
+42:{')is the normalised pixel value that is constrained in a fixed range.':') is the normalized pixel intensity within the chosen range.'},
+52:{' is the final feature map; and ':' is the final feature map, and '},
+55:{' represents the reduced temporal length after downsampling; and ':' is the temporal length after downsampling, and '},
+58:{' represent query, key, and value embeddings respectively.':' are the query, key and value embeddings, respectively.'},
+76:{' are biases; Dropout prevents overfitting; and ':' are biases. Dropout regularizes the classifier, and '},
+85:{' is the convergence threshold ensuring stable model optimisation.':' is the convergence threshold.'},
+}
+for index,mapping in run_edits.items():
+    for r in paragraphs[index].runs:
+        if r.text in mapping:
+            r.text=mapping[r.text];r.font.highlight_color=WD_COLOR_INDEX.YELLOW
+
+manifest=json.loads((ROOT.parent/'completion_work/passages.json').read_text())
+for key,value in manifest['passages'].items():value['text']=d.paragraphs[value['paragraph_index']].text
+manifest['baseline']=str(ROOT/'baseline_manuscript.docx')
+manifest['comparison_basis']='Language cleanup within the current reviewer revision; existing yellow marks preserved.'
+(ROOT/'passages.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False))
+d.save(ROOT/'MotionFedNet_Analytical_Highlighted.docx')
+print('Polished',len(edits),'paragraphs and adjacent equation prose; results unchanged.')
+
+
+# ============================================================================
+# FILE: document_editing/build_responses.py.txt
+# Final reviewer responses and exact manuscript quotations
+# ============================================================================
+
+from pathlib import Path
+import json
+import re
+import unicodedata
+import fitz
+from docx import Document
+from docx.shared import Inches, Pt, RGBColor
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml.ns import qn
+
+ROOT = Path(__file__).resolve().parent
+passages = json.loads((ROOT/'passages.json').read_text())['passages']
+passages.pop('temporal_definition', None)
+pdf = fitz.open(ROOT/'manuscript_render/MotionFedNet_Analytical_Highlighted.pdf')
+
+
+def norm(s):
+    s = unicodedata.normalize('NFKC', s).casefold()
+    s = s.replace('’', "'").replace('‘', "'").replace('“', '"').replace('”', '"')
+    return re.sub(r'[\s\-–—\u00ad]+', '', s)
+
+
+pages = [norm(p.get_text(clip=fitz.Rect(0, 72, p.rect.width, p.rect.height-40))) for p in pdf]
+joined = ''.join(pages)
+ends = []
+total = 0
+for p in pages:
+    total += len(p)
+    ends.append(total)
+
+
+def locate(key):
+    text = norm(passages[key]['text'])
+    prefix = text[:min(100, len(text))]
+    start = joined.find(prefix)
+    if start < 0:
+        raise ValueError('Cannot locate start: ' + key)
+    end = joined.find(text[-min(100, len(text)):], start)
+    if end < 0:
+        raise ValueError('Cannot locate end: ' + key)
+    end += min(100, len(text))
+    first = next(i+1 for i, x in enumerate(ends) if x > start)
+    last = next(i+1 for i, x in enumerate(ends) if x >= end)
+    return first, last
+
+
+locations = {key: locate(key) for key in passages}
+(ROOT/'verified_locations.json').write_text(json.dumps(locations, indent=2)+'\n')
+
+
+def page_range(keys):
+    first = min(locations[k][0] for k in keys)
+    last = max(locations[k][1] for k in keys)
+    return f'page {first}' if first == last else f'pages {first}–{last}'
+
+
+source = Document(ROOT.parent/'upload/Uma visweshar comments.docx')
+comment_ranges = [(1,9),(10,21),(22,29),(30,36),(37,45),(46,51),(52,58)]
+comments = ['\n'.join(p.text for p in source.paragraphs[a:b] if p.text.strip()) for a,b in comment_ranges]
+comments[-1] += '\n' + source.paragraphs[59].text
+keys = [
+ ['gap_heading','G1','G2','G3','G4','contribution_heading','C1','C2','C3','C4'],
+ ['discussion_heading','discussion_1','discussion_2','discussion_3','discussion_4','discussion_5'],
+ ['statistical_units','paired_method','bootstrap_method','paired_results','paired_effects'],
+ ['training_budget','configuration','source_counts','official_splits','repro_heading','repro_evidence','repro_boundary','code_url'],
+ ['limitations_heading','limitations_compact'],
+ ['novelty','conclusion'],
+ ['sampling','rgb_flow','fusion','notation','comparison','ablation','timing_protocol','corruption_protocol','mu_clients','power_protocol'],
+]
+places = [
+ 'Sections 1.1–1.2, '+page_range(keys[0])+'.',
+ 'Section 5.7, '+page_range(keys[1])+'; Tables 6, 9–11, 13 and 16.',
+ 'Section 5.1, '+page_range(keys[2][:3])+'; Section 5.4, '+page_range(keys[2][3:])+'; Table 13 and references [37]–[39].',
+ 'Section 2, '+page_range(['training_budget'])+'; Section 3, '+page_range(['configuration'])+'; Section 5.1, '+page_range(['source_counts','official_splits'])+'; Section 5.8, '+page_range(['repro_heading','repro_evidence','repro_boundary','code_url'])+'; Tables 1 and 3.',
+ 'Section 7, '+page_range(keys[4])+', immediately after the Conclusion.',
+ 'Introduction, '+page_range(['novelty'])+'; Conclusion, '+page_range(['conclusion'])+'; contribution mapping in Section 1.2.',
+ 'Sections 2–3, '+page_range(['sampling','rgb_flow','fusion','notation'])+', Eqs. (7)–(13); Section 5.3, '+page_range(['ablation','timing_protocol'])+'; Section 5.4, '+page_range(['corruption_protocol'])+'; Section 5.5, '+page_range(['mu_clients'])+'; Section 5.6, '+page_range(['power_protocol'])+'.',
+]
+responses = ['Section 1.1 defines four research gaps: the contribution of fusion, federated optimization, operational cost and membership exposure. Section 1.2 maps C1–C4 to G1–G4. The evaluation questions explain how the component comparisons and statistical analyses address these gaps.', 'The Discussion relates the results to the mechanisms used by ViViT, Video Swin, MViT, VideoMAE, FedAvg, FedProx and SCAFFOLD. It examines local and temporal features, the computational cost of attention, pretraining, client drift and the nearly identical client label proportions. The HMDB51 interpretation considers visual contrast and temporal information. Runtime, energy, communication and membership exposure are discussed alongside recognition. Approximate component differences remain descriptive, and published architectures serve as conceptual comparisons rather than matched experimental benchmarks.', 'The matched HMDB51 predictions support paired Cohen d_z, exact signed-rank sign randomization, paired percentile bootstrap intervals and Holm correction across five perturbations. The bootstrap uses 100,000 replicates and seed 20261219. For binary correctness differences, all nonzero absolute differences are tied, so the exact signed-rank and McNemar calculations give the same binomial probability. Frame dropout and low illumination have d_z values 0.2288 and 0.2869, with accuracy-loss intervals of 3.33–13.89 and 5.00–14.44 percentage points. These calculations assume independent record pairs. Cross-model inference remains unresolved because approximate model means and export-field descriptions do not provide matched per-model predictions. Some comparison and ablation means also do not match the possible five-run averages for 406 decisions. The MotionFedNet mean of 99.11% is recalculated from saved predictions; rounded comparison means cannot determine run-level effect sizes or significance.', 'The training description specifies seeds 42, 123, 2024, 3407 and 5678; batch size one; learning rate 0.0005; 16 RGB frames; dropout 0.5; five clients; 25 communication rounds; three local epochs per round; FedProx μ = 0.01; and an RTX 4090 with 24 GB memory. A client participating in all rounds completes 75 local epochs. Checkpoints are named MotionFedNet_Run1.pth through MotionFedNet_Run5.pth, with training and validation loss and accuracy monitored during each run. The seed values and filenames describe the procedure, but the corresponding logs and checkpoints have not been independently verified. The three official split lists contain 613/241, 613/241 and 618/236 training/test videos. Each uses the same 854-video population and has no training/test video or source-group overlap within that split. The 406-record evaluation remains separate from these official test lists. Source-list checks and calculations from saved predictions are reproducible; original-record source separation and independent training reproduction remain unverified. The code repository URL is left blank in blue.', 'Section 7 contains a four-line statement after the Conclusion. It acknowledges the six-class, near-IID scope and the need to verify source separation and training reproduction. Further work covers official splits, all classes, non-IID clients, hardware validation, differential privacy and secure aggregation. Expected performance ranges are excluded from the results, and a three-split mean or SD is not presented without measured split outcomes.', 'The Introduction and Conclusion frame MotionFedNet as an experimental systems investigation of convolution–attention fusion under federated optimization. The contribution is the combined analysis of recognition, component behaviour, client distributions, operational cost and membership exposure. The four contributions are mapped to the research gaps, without presenting established convolution, attention or optimization methods as new inventions.', 'The fusion description distinguishes concatenation of attended branch outputs from the ablation that omits cross-attention. The configuration consistently uses three RGB channels, 16 uniformly sampled frames and learning rate 0.0005. Optical flow illustrates preprocessing. Input frame sampling is separated from backbone temporal pooling, and Eq. (7) uses temporal length T_l rather than assuming a fixed T/8 reduction. The text also distinguishes the proximal coefficient μ = 0.01 from the client count of five. Corruption strengths, timing iterations, the wall-clock timer, NVML sampling and the energy conversion are specified. The evaluation uses 406 test identifiers per run and 2,030 predictions across five runs. Table 5 gives 99.11 ± 0.13% from the saved predictions; Table 9 contains separate descriptive component summaries. For example, 99.12% cannot be obtained by rounding an equally weighted five-run mean of 406 discrete decisions to two decimals. Rounded means cannot resolve these differences or determine individual predictions. Source mapping, training files, CUDA timing boundaries and the device or aggregate power domain still require verification from the original records. The four-line statement after the Conclusion summarizes these boundaries and further work.']
+
+d = Document()
+sec = d.sections[0]
+sec.page_width, sec.page_height = Inches(8.5), Inches(11)
+sec.top_margin = sec.bottom_margin = Inches(.8)
+sec.left_margin = sec.right_margin = Inches(.9)
+normal = d.styles['Normal']
+normal.font.name = 'Times New Roman'
+normal.font.size = Pt(12)
+normal.font.color.rgb = RGBColor(0,0,0)
+normal.paragraph_format.line_spacing = 1.05
+normal.paragraph_format.space_after = Pt(4)
+normal.paragraph_format.widow_control = True
+for style_name in ['Title','Heading 1','Heading 2']:
+    st = d.styles[style_name]
+    st.font.name = 'Times New Roman'
+    st.font.color.rgb = RGBColor(0,0,0)
+for border in d.styles['Title'].element.xpath('./w:pPr/w:pBdr/w:bottom'):
+    border.set(qn('w:val'),'nil')
+p=d.add_paragraph('Response to Revision Comments')
+p.alignment=WD_ALIGN_PARAGRAPH.CENTER
+p.paragraph_format.keep_with_next=True
+p.runs[0].bold=True
+p.runs[0].font.size=Pt(16)
+p=d.add_paragraph('MotionFedNet')
+p.alignment=WD_ALIGN_PARAGRAPH.CENTER
+p.paragraph_format.keep_with_next=True
+p.runs[0].bold=True
+p.runs[0].font.size=Pt(14)
+
+
+def label(text):
+    p=d.add_paragraph()
+    p.paragraph_format.keep_with_next=True
+    p.add_run(text).bold=True
+
+
+for i in range(7):
+    p=d.add_paragraph()
+    p.paragraph_format.space_before=Pt(10)
+    p.paragraph_format.keep_with_next=True
+    p.add_run(f'Revision Comment {i+1}  R1-C{i+1}').bold=True
+    label('Revision Comment')
+    d.add_paragraph(comments[i])
+    label('Place in the Manuscript')
+    d.add_paragraph(places[i])
+    label('Author Response')
+    d.add_paragraph(responses[i])
+    label('Text Added in the Manuscript')
+    for key in keys[i]:
+        text=passages[key]['text']
+        p=d.add_paragraph(text)
+        p.paragraph_format.alignment=WD_ALIGN_PARAGRAPH.JUSTIFY
+        if key.endswith('heading'):
+            p.paragraph_format.keep_with_next=True
+        if key=='limitations_compact':
+            p.paragraph_format.alignment=WD_ALIGN_PARAGRAPH.LEFT
+        if key=='code_url':
+            p.clear()
+            prefix,blank=text.split('____________________')
+            p.add_run(prefix)
+            r=p.add_run('____________________')
+            r.font.color.rgb=RGBColor(0,0,255)
+            r.font.underline=True
+            assert not blank
+    
+d.core_properties.author='Desa Uma Vishweshwar; M Shanmugam'
+d.core_properties.last_modified_by='Desa Uma Vishweshwar; M Shanmugam'
+d.core_properties.title='MotionFedNet Response to Revision Comments'
+d.core_properties.subject='Responses to seven priority revision comments'
+d.core_properties.comments=''
+d.core_properties.keywords=''
+d.save(ROOT/'MotionFedNet_Reviewer_Responses.docx')
+# Validate exact quotations against the final manuscript text, not an edit plan.
+ms=Document(ROOT/'MotionFedNet_Analytical_Highlighted.docx')
+ms_text={p.text for p in ms.paragraphs}
+assert all(passages[k]['text'] in ms_text for group in keys for k in group)
+assert len(d.tables)==0 and not d._element.xpath('.//w:highlight')
+assert [p.text for p in d.paragraphs if p.text in comments]==comments
+print('Response sheet built: all 7 exact comments, verified page locations and verbatim manuscript passages.')
+print('Location summary:',places)
+
